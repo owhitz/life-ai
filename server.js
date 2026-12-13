@@ -7,7 +7,7 @@ const crypto = require("crypto");
 const W = +process.env.W || 720, H = +process.env.H || 1280, FPS = 30;
 const MAX_SECONDS = +process.env.MAX_SECONDS || 120;
 const app = express();
-const upload = multer({ dest: "/tmp/up", limits: { fileSize: 300 * 1024 * 1024, files: 32 } });
+const upload = multer({ dest: "/tmp/up", limits: { fileSize: 100 * 1024 * 1024, files: 32 } });
 const jobs = {};
 let chain = Promise.resolve();
 
@@ -106,11 +106,14 @@ async function processJob(id, files, plan) {
 }
 
 const uploads = {};
-app.post("/upload", upload.single("file"), (req, res) => {
-  if (!req.file) return res.status(400).json({ error: "Arquivo não recebido." });
-  const fid = crypto.randomUUID();
-  uploads[fid] = { path: req.file.path, mimetype: req.file.mimetype, t: Date.now() };
-  res.json({ fid });
+app.post("/upload", (req, res) => {
+  upload.single("file")(req, res, (err) => {
+    if (err) return res.status(400).json({ error: err.code === "LIMIT_FILE_SIZE" ? "Arquivo maior que 100 MB." : "Falha ao receber o arquivo." });
+    if (!req.file) return res.status(400).json({ error: "Arquivo não recebido." });
+    const fid = crypto.randomUUID();
+    uploads[fid] = { path: req.file.path, mimetype: req.file.mimetype, t: Date.now() };
+    res.json({ fid });
+  });
 });
 setInterval(() => {
   for (const [k, u] of Object.entries(uploads)) {
