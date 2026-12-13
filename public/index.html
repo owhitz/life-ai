@@ -70,6 +70,7 @@ button:focus-visible{outline:2px solid var(--ac);outline-offset:2px}
 <section>
 <h2>Como vai ser a edit</h2>
 <textarea id="pr" placeholder="Ex: edit do Neymar estilo velocity, cortes rápidos no drop, bastante glow e shake"></textarea>
+<input type="text" id="tx" maxlength="40" placeholder="Texto na edit (opcional). Ex: LOVE ME" style="width:100%;margin-top:10px;border:1px solid var(--ln);border-radius:12px;background:var(--bg);color:var(--ink);font:inherit;padding:12px">
 </section>
 
 <section>
@@ -112,7 +113,7 @@ const STYLES = {
  Manga:{cut:2,fx:["Black & White","Flash","Sharpen"]},
  Hoodtrap:{cut:2,fx:["Neon","RGB Split","Glow"]}
 };
-const FX = ["Glow","Motion Blur","Shake","Flash","RGB Split","Glitch","Zoom Blur","VHS","Vintage","Black & White","Neon","Sharpen","Color Boost","Chromatic"];
+const FX = ["Glow","Motion Blur","Shake","Flash","RGB Split","Glitch","Zoom Blur","VHS","Vintage","Black & White","Neon","Sharpen","Color Boost","Chromatic","Velocity","Spin Blur","Strobe","Grain","Slide","Fade"];
 const $ = id => document.getElementById(id);
 const S = {mus:null, intro:null, clips:[], style:"Velocity", fx:new Set(), beats:[], str:[], dur:0, wave:[]};
 
@@ -237,7 +238,7 @@ $("go").onclick=async()=>{
  }
  $("run").scrollIntoView({block:"nearest"});
  $("stat").innerHTML=`<div>${Math.round(S.bpm)}<small>BPM</small></div><div>${p.cuts.length}<small>cortes</small></div><div>${p.effs.filter(e=>e.drop).length/2|0}<small>drops</small></div><div>${S.style}<small>estilo</small></div>`;
- draw(p);S.plan=p;S.req={beats:S.beats.map(x=>+x.toFixed(3)),str:S.str.map(x=>+x.toFixed(2)),dur:+S.dur.toFixed(2),bpm:Math.round(S.bpm),style:S.style,cut:p.cut,fx:p.chosen};
+ draw(p);S.plan=p;S.req={beats:S.beats.map(x=>+x.toFixed(3)),str:S.str.map(x=>+x.toFixed(2)),dur:+S.dur.toFixed(2),bpm:Math.round(S.bpm),style:S.style,cut:p.cut,fx:p.chosen,text:$("tx").value};
  let rep=0;p.cuts.forEach((c,i)=>{if(i&&c.clip===p.cuts[i-1].clip)rep++});
  $("ver").textContent=`Verificação: todos os ${p.cuts.length} cortes caem em batidas e ${rep?rep+" clip(s) repetiram em sequência (só acontece com um clip enviado).":"nenhum clip repete em sequência."} Cortes a cada ${p.cut} batida(s). Efeitos: ${p.fxl.join(", ")}. No render, a IA escolhe os melhores trechos dos clips.`;
  $("out").hidden=false;$("go").disabled=false;
@@ -287,3 +288,4 @@ $("rend").onclick=async()=>{
 </script>
 </body>
 </html>
+ 
