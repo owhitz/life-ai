@@ -237,7 +237,7 @@ $("rend").onclick=async()=>{
     msg.textContent="";const v=document.createElement("video");v.controls=true;v.playsInline=true;v.src="/result/"+j.id;
     v.style.cssText="width:100%;max-height:70vh;border-radius:12px";msg.appendChild(v);
     const a=document.createElement("a");a.href="/result/"+j.id;a.download="life-ai-edit.mp4";a.textContent="Baixar edit";a.className="go";
-    a.style.cssText="display:block;text-align:center;margin-top:10px;text-decoration:none";msg.appendChild(a);break;
+    a.style.cssText="display:block;text-align:center;margin-top:10px;text-decoration:none";msg.appendChild(a);setTimeout(()=>a.click(),400);break;
    }
   }
  }catch(e){msg.textContent="Não consegui renderizar: "+e.message}
