@@ -223,12 +223,23 @@ $("go").onclick=async()=>{
  $("out").scrollIntoView({behavior:"smooth",block:"start"});
 };
 
+const up=(f,label)=>new Promise((ok,no)=>{
+ const x=new XMLHttpRequest();x.open("POST","/upload");
+ x.upload.onprogress=e=>{if(e.lengthComputable)$("rmsg").textContent="Enviando "+label+" "+Math.round(e.loaded/e.total*100)+"%"};
+ x.onload=()=>{try{const j=JSON.parse(x.responseText);x.status<300?ok(j.fid):no(new Error(j.error||"erro"))}catch(e){no(new Error("resposta inválida do servidor"))}};
+ x.onerror=()=>no(new Error("falha ao enviar "+f.name+" ("+Math.round(f.size/1048576)+" MB)"));
+ const fd=new FormData();fd.append("file",f);x.send(fd);
+});
 $("rend").onclick=async()=>{
  const b=$("rend"),msg=$("rmsg");b.disabled=true;msg.textContent="Enviando arquivos...";
- const fd=new FormData();fd.append("music",S.mus);if(S.intro)fd.append("intro",S.intro);
- S.clips.forEach(f=>fd.append("clips",f));fd.append("plan",JSON.stringify(S.plan));
  try{
-  const r=await fetch(RENDER_API,{method:"POST",body:fd});const j=await r.json();if(!r.ok)throw new Error(j.error||"erro");
+  const clips=[];
+  const music=await up(S.mus,"música");
+  const intro=S.intro?await up(S.intro,"intro"):null;
+  for(let i=0;i<S.clips.length;i++)clips.push(await up(S.clips[i],"clip "+(i+1)+" de "+S.clips.length));
+  msg.textContent="Iniciando render...";
+  const r=await fetch(RENDER_API,{method:"POST",headers:{"Content-Type":"application/json"},body:JSON.stringify({music,intro,clips,plan:S.plan})});
+  const j=await r.json();if(!r.ok)throw new Error(j.error||"erro");
   for(;;){
    await wait(1500);const s=await (await fetch("/status/"+j.id)).json();
    if(s.status==="error")throw new Error(s.error);
