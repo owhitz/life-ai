@@ -133,12 +133,29 @@ function ready(){
 }
 function mark(id,el,txt){$(id).classList.add("ok");$(id).querySelector("span").textContent=txt}
 
-$("fInt").onchange=e=>{S.intro=e.target.files[0]||null;if(S.intro)mark("dInt",0,S.intro.name)};
-$("fClp").onchange=e=>{S.clips=[...e.target.files];if(S.clips.length)mark("dClp",0,S.clips.length+" clip(s) escolhido(s)");ready()};
+const MAXB=100*1048576;
+const sp=(id,t)=>{$(id).querySelector("span").textContent=t};
+async function keep(f){
+ if(f.size>MAXB)throw new Error(f.name+" tem "+Math.round(f.size/1048576)+" MB. O limite é 100 MB.");
+ let buf;try{buf=await f.arrayBuffer()}catch(e){throw new Error("O celular não deixou ler "+f.name+". Salve o arquivo na Galeria ou em Downloads e escolha de lá.")}
+ return new File([buf],f.name,{type:f.type});
+}
+$("fInt").onchange=async e=>{
+ const f=e.target.files[0];if(!f)return;sp("dInt","Lendo "+f.name+"...");
+ try{S.intro=await keep(f);mark("dInt",0,S.intro.name)}catch(err){S.intro=null;$("dInt").classList.remove("ok");sp("dInt",err.message)}
+};
+$("fClp").onchange=async e=>{
+ const list=[...e.target.files];if(!list.length)return;S.clips=[];sp("dClp","Lendo clips...");
+ const bad=[];
+ for(const f of list){try{S.clips.push(await keep(f))}catch(err){bad.push(err.message)}}
+ if(S.clips.length)mark("dClp",0,S.clips.length+" clip(s) pronto(s)"+(bad.length?" · "+bad[0]:""));
+ else{$("dClp").classList.remove("ok");sp("dClp",bad[0]||"Nenhum clip lido.")}
+ ready();
+};
 $("fMus").onchange=async e=>{
- const f=e.target.files[0];if(!f)return;S.mus=f;mark("dMus",0,"Analisando "+f.name+"...");
- try{await analyze(f);mark("dMus",0,f.name+" · "+Math.round(S.bpm)+" BPM · "+S.beats.length+" batidas")}
- catch(err){S.mus=null;$("dMus").classList.remove("ok");$("dMus").querySelector("span").textContent="Não consegui ler esse arquivo. Tente um MP3 ou M4A."}
+ const f=e.target.files[0];if(!f)return;S.mus=null;ready();sp("dMus","Lendo "+f.name+"...");
+ try{S.mus=await keep(f);mark("dMus",0,"Analisando "+f.name+"...");await analyze(S.mus);mark("dMus",0,f.name+" · "+Math.round(S.bpm)+" BPM · "+S.beats.length+" batidas")}
+ catch(err){S.mus=null;$("dMus").classList.remove("ok");sp("dMus",/limite|celular/.test(err.message)?err.message:"Não consegui ler esse arquivo. Tente um MP3 ou M4A.")}
  ready();
 };
 
@@ -257,3 +274,4 @@ $("rend").onclick=async()=>{
 </script>
 </body>
 </html>
+ 
