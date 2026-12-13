@@ -6,6 +6,7 @@ const crypto = require("crypto");
 
 const W = +process.env.W || 540, H = +process.env.H || 960, FPS = 30;
 const MAX_SECONDS = +process.env.MAX_SECONDS || 60;
+const FONT = process.env.FONT || "/usr/share/fonts/truetype/dejavu/DejaVuSans-Bold.ttf";
 const app = express();
 const upload = multer({ dest: "/tmp/up", limits: { fileSize: 100 * 1024 * 1024, files: 32 } });
 const jobs = {}, uploads = {};
@@ -22,24 +23,29 @@ const HIT = {
   "Glitch": "rgbashift=rh=10:bv=-10:enable='lt(t,0.25)',noise=alls=30:allf=t:enable='lt(t,0.25)'",
   "Motion Blur": "tmix=frames=4:enable='lt(t,0.35)'",
   "Chromatic": "rgbashift=rh=5:bh=-5:enable='lt(t,0.3)'",
+  "Strobe": "eq=brightness='0.75*lt(t,0.21)*max(0,1-mod(t,0.07)/0.05)':eval=frame",
+  "Spin Blur": `scale=${Math.round(W * 1.45)}:${Math.round(H * 1.45)},rotate=a='0.35*max(0,1-t/0.35)':ow=iw:oh=ih:c=black,crop=${W}:${H},tmix=frames=3:enable='lt(t,0.35)'`,
+  "Slide": `pad=w=iw*2:h=ih:x=0:y=0:color=black,crop=w=${W}:h=${H}:x='${W}*max(0,1-t/0.2)':y=0,tmix=frames=2:enable='lt(t,0.2)'`,
+  "Fade": "fade=t=in:st=0:d=0.18:color=black",
 };
 // GRADE: visual constante, igual em todos os cortes (edit consistente)
 const GRADE = {
   "Color Boost": "eq=saturation=1.45:contrast=1.08",
-  "Vintage": "curves=vintage",
+  "Vintage": "curves=vintage,noise=alls=10:allf=t",
   "VHS": "noise=alls=10:allf=t,eq=saturation=0.85,rgbashift=rh=2:bh=-2",
   "Black & White": "hue=s=0,eq=contrast=1.2",
   "Neon": "eq=saturation=1.9:contrast=1.15",
   "Sharpen": "unsharp=5:5:1.0",
+  "Grain": "noise=alls=16:allf=t+u",
   "Glow": null, // composto, tratado em seg()
 };
 const STYLES = {
-  Velocity: { cut: 2, hits: ["Zoom Blur", "Motion Blur"], grade: ["Color Boost"] },
-  Flow: { cut: 4, hits: ["Motion Blur", "Chromatic"], grade: ["Glow"] },
+  Velocity: { cut: 2, hits: ["Zoom Blur", "Motion Blur"], grade: ["Color Boost"], vel: true },
+  Flow: { cut: 4, hits: ["Motion Blur", "Chromatic"], grade: ["Glow"], vel: true },
   Hardstyle: { cut: 1, hits: ["Shake", "Flash", "Glitch"], grade: ["Sharpen"] },
   Phonk: { cut: 2, hits: ["Shake", "Glitch", "RGB Split"], grade: ["VHS"] },
   Reverse: { cut: 4, hits: ["Glitch", "RGB Split"], grade: ["Neon"] },
-  Mixtape: { cut: 4, hits: ["Flash"], grade: ["Vintage"] },
+  Mixtape: { cut: 4, hits: ["Spin Blur", "Flash"], grade: ["Vintage"] },
   Manga: { cut: 2, hits: ["Flash", "Shake"], grade: ["Black & White", "Sharpen"] },
   Hoodtrap: { cut: 2, hits: ["RGB Split", "Zoom Blur"], grade: ["Neon"] },
 };
@@ -126,6 +132,8 @@ function bestWindow(infos, d, used, lastCi, allowOverlap) {
 
 function buildPlan(P, infos, hasIntro, ref) {
   const style = STYLES[P.style] || STYLES.Velocity;
+  const chosen = P.fx || [];
+  const vel = chosen.includes("Velocity") || !!style.vel;
   const bi = 60 / (P.bpm || 110);
   let cut = P.cut || style.cut;
   if (ref && ref.shot) cut = Math.max(1, Math.min(8, Math.round(ref.shot / bi)));
@@ -167,31 +175,35 @@ function buildPlan(P, infos, hasIntro, ref) {
   const order = [...body].sort((x, y) => (y.drop - x.drop) || (y.s - x.s));
   for (const s of order) {
     const d = s.b - s.a, i = slots.indexOf(s);
+    s.vel = vel && !s.drop && d >= 0.7 && body.indexOf(s) % 2 === 1;
+    const dd = s.vel ? d * 1.25 + 0.1 : d;
     const near = slots[i - 1] && slots[i - 1].ci !== undefined ? slots[i - 1].ci : (slots[i + 1] || {}).ci;
-    let w = bestWindow(infos, d, used, near, false) || bestWindow(infos, d, used, near, true);
+    let w = bestWindow(infos, dd, used, near, false) || bestWindow(infos, dd, used, near, true);
     if (!w) { const ci = infos.findIndex(c => !c.img) >= 0 ? infos.findIndex(c => !c.img) : 0; w = { ci, start: infos[ci].scenes[0][0] }; }
-    s.ci = w.ci; s.start = w.start; used[w.ci].push([w.start, w.start + d]);
+    s.ci = w.ci; s.start = w.start; used[w.ci].push([w.start, w.start + dd]);
   }
   // efeitos: cor igual na edit toda, hits só nas batidas
-  const chosen = P.fx || [];
   const grade = [...new Set([...chosen.filter(n => n in GRADE), ...(chosen.some(n => n in GRADE) ? [] : style.grade), ...(ref && ref.sat > 14 ? ["Color Boost"] : [])])].slice(0, 2);
   let pool = chosen.filter(n => n in HIT);
   if (!pool.length) pool = style.hits;
   body.forEach((s, k) => {
     s.fx = [];
-    if (s.drop) { s.fx.push("Flash"); s.fx.push(pool.find(n => n !== "Flash") || "Zoom Blur"); }
+    if (s.drop) { s.fx.push("Strobe"); s.fx.push(pool.find(n => n !== "Flash" && n !== "Strobe") || "Zoom Blur"); }
     else if (k % 2 === 0) s.fx.push(pool[k % pool.length]);
     s.fx = [...new Set(s.fx)].slice(0, 2);
   });
+  slots.forEach((s, i) => { s.text = !!P.text && (i === 0 || i === slots.length - 1); });
   return { slots, grade, total, vidEnd, truncated, cut };
 }
 
 // ---------- render ----------
-async function seg(src, start, dur, hits, grade, out) {
+async function seg(src, start, dur, hits, grade, out, opt = {}) {
   const args = ["-y"];
   if (/^image\//.test(src.mimetype)) args.push("-loop", "1", "-t", dur.toFixed(3), "-i", src.path);
-  else args.push("-stream_loop", "-1", "-ss", start.toFixed(2), "-t", dur.toFixed(3), "-i", src.path);
-  let g = `[0:v]fps=${FPS},scale=${W}:${H}:force_original_aspect_ratio=increase:flags=fast_bilinear,crop=${W}:${H},setsar=1[v0]`;
+  else args.push("-stream_loop", "-1", "-ss", start.toFixed(2), "-t", (opt.vel ? dur * 1.25 + 0.1 : dur).toFixed(3), "-i", src.path);
+  // velocity: começa em câmera lenta (0.5x) e acelera (2x) no tempo do corte
+  const pre = opt.vel ? `setpts='if(lt(T,${(dur * 0.25).toFixed(3)}),T/0.5,${(dur * 0.5).toFixed(3)}+(T-${(dur * 0.25).toFixed(3)})/2)/TB',` : "";
+  let g = `[0:v]${pre}fps=${FPS},scale=${W}:${H}:force_original_aspect_ratio=increase:flags=fast_bilinear,crop=${W}:${H},setsar=1[v0]`;
   let k = 0;
   for (const n of hits) if (HIT[n]) { g += `;[v${k}]${HIT[n]}[v${k + 1}]`; k++; }
   for (const n of grade) {
@@ -200,6 +212,7 @@ async function seg(src, start, dur, hits, grade, out) {
     else continue;
     k++;
   }
+  if (opt.textfile) { g += `;[v${k}]drawtext=fontfile=${FONT}:textfile=${opt.textfile}:fontsize=${opt.fs}:fontcolor=white:borderw=4:bordercolor=0xff2a7a@0.9:x=(w-text_w)/2:y='h*0.72-(1-min(1,t/0.25))*40':alpha='min(1,t/0.2)'[v${k + 1}]`; k++; }
   g += `;[v${k}]format=yuv420p[out]`;
   args.push("-filter_complex", g, "-map", "[out]", "-an", "-t", dur.toFixed(3), "-c:v", "libx264", "-preset", "ultrafast", "-crf", "24", "-r", String(FPS), out);
   await run("ffmpeg", args);
@@ -216,13 +229,18 @@ async function processJob(id, files, P) {
     for (let i = 0; i < files.clips.length; i++) { infos.push(await analyzeClip(files.clips[i])); j.progress = Math.round(((i + 1) / files.clips.length) * 25); }
     j.stage = "Montando a edit";
     const plan = buildPlan(P, infos, !!files.intro, ref);
+    let tf = null, tsize = 0;
+    if (P.text && fs.existsSync(FONT)) {
+      tf = `${dir}/text.txt`; fs.writeFileSync(tf, P.text);
+      tsize = Math.max(26, Math.min(Math.round(W * 0.1), Math.floor((W * 0.9) / (P.text.length * 0.72))));
+    }
     const lines = [];
     let last = null;
     for (let i = 0; i < plan.slots.length; i++) {
       const s = plan.slots[i], d = s.b - s.a;
       const src = s.intro ? files.intro : files.clips[s.ci];
       const out = `${dir}/s${i}.mp4`;
-      await seg(src, s.intro ? 0 : s.start, d, s.fx || [], plan.grade, out);
+      await seg(src, s.intro ? 0 : s.start, d, s.fx || [], plan.grade, out, { vel: s.vel, textfile: s.text ? tf : null, fs: tsize });
       lines.push(`file '${out}'`); last = out;
       j.progress = 25 + Math.round(((i + 1) / plan.slots.length) * 65);
       console.log(`job ${id.slice(0, 6)}: corte ${i + 1}/${plan.slots.length} (${Math.round((Date.now() - j.t0) / 1000)}s)`);
@@ -279,7 +297,8 @@ app.post("/render", express.json({ limit: "2mb" }), (req, res) => {
       beats: p.beats, str: p.str, dur: p.dur, bpm: Number.isFinite(p.bpm) ? p.bpm : 110,
       style: STYLES[p.style] ? p.style : "Velocity",
       cut: Number.isInteger(p.cut) && p.cut >= 1 && p.cut <= 8 ? p.cut : 0,
-      fx: (Array.isArray(p.fx) ? p.fx : []).filter(n => typeof n === "string" && (n in HIT || n in GRADE)),
+      fx: (Array.isArray(p.fx) ? p.fx : []).filter(n => typeof n === "string" && (n in HIT || n in GRADE || n === "Velocity")),
+      text: typeof p.text === "string" ? p.text.replace(/[^\p{L}\p{N} !?.,'+&-]/gu, "").slice(0, 40).trim().toUpperCase() : "",
     };
     const id = crypto.randomUUID();
     jobs[id] = { status: "queued", progress: 0 };
