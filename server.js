@@ -105,20 +105,37 @@ async function processJob(id, files, plan) {
   }
 }
 
-app.post("/render", upload.fields([{ name: "music", maxCount: 1 }, { name: "intro", maxCount: 1 }, { name: "clips", maxCount: 30 }]), (req, res) => {
-  const f = req.files || {};
-  const all = Object.values(f).flat();
-  const fail = (m) => { all.forEach(x => fs.rm(x.path, { force: true }, () => {})); return res.status(400).json({ error: m }); };
+const uploads = {};
+app.post("/upload", upload.single("file"), (req, res) => {
+  if (!req.file) return res.status(400).json({ error: "Arquivo não recebido." });
+  const fid = crypto.randomUUID();
+  uploads[fid] = { path: req.file.path, mimetype: req.file.mimetype, t: Date.now() };
+  res.json({ fid });
+});
+setInterval(() => {
+  for (const [k, u] of Object.entries(uploads)) {
+    if (Date.now() - u.t > 60 * 60 * 1000) { fs.rm(u.path, { force: true }, () => {}); delete uploads[k]; }
+  }
+}, 10 * 60 * 1000);
+
+app.post("/render", express.json({ limit: "2mb" }), (req, res) => {
+  const fail = (m) => res.status(400).json({ error: m });
   try {
-    if (!f.music || !f.clips || !f.clips.length) return fail("Envie a música e pelo menos um clip.");
-    const plan = JSON.parse(req.body.plan || "{}");
+    const b = req.body || {};
+    const pick = (k) => (typeof k === "string" && uploads[k]) ? uploads[k] : null;
+    const music = pick(b.music);
+    const clips = (Array.isArray(b.clips) ? b.clips : []).map(pick).filter(Boolean);
+    const intro = b.intro ? pick(b.intro) : null;
+    if (!music || !clips.length) return fail("Arquivos não encontrados. Envie de novo.");
+    const plan = b.plan || {};
     if (!Array.isArray(plan.cuts) || !Array.isArray(plan.effs) || !plan.cuts.length || plan.cuts.length > 400) return fail("Plano inválido.");
     const ok = plan.cuts.every(c => Number.isFinite(c.a) && Number.isFinite(c.b) && c.b > c.a && Number.isInteger(c.clip) && c.clip >= 0);
     if (!ok || plan.cuts[plan.cuts.length - 1].b > MAX_SECONDS) return fail("Plano inválido ou longo demais.");
     plan.effs = plan.effs.filter(e => e && Number.isFinite(e.t) && typeof e.n === "string");
     const id = crypto.randomUUID();
     jobs[id] = { status: "queued", progress: 0 };
-    const files = { music: f.music[0], intro: f.intro && f.intro[0], clips: f.clips };
+    const files = { music, intro, clips };
+    [b.music, b.intro, ...b.clips].forEach(k => { delete uploads[k]; });
     chain = chain.then(() => processJob(id, files, plan));
     res.json({ id });
   } catch (e) { fail("Não entendi o pedido."); }
