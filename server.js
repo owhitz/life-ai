@@ -8,105 +8,249 @@ const W = +process.env.W || 540, H = +process.env.H || 960, FPS = 30;
 const MAX_SECONDS = +process.env.MAX_SECONDS || 60;
 const app = express();
 const upload = multer({ dest: "/tmp/up", limits: { fileSize: 100 * 1024 * 1024, files: 32 } });
-const jobs = {};
+const jobs = {}, uploads = {};
 let chain = Promise.resolve();
-
 app.use(express.static("public"));
 
-// Filtros do FFmpeg para cada efeito. t = segundos desde o início do corte.
-const FX = {
-  "Motion Blur": "tmix=frames=3",
-  "Shake": `crop=w=iw*0.93:h=ih*0.93:x='(iw-ow)/2+sin(t*45)*(iw-ow)/2':y='(ih-oh)/2+cos(t*52)*(ih-oh)/2',scale=${W}:${H}`,
-  "Flash": "eq=brightness='0.7*max(0,1-t/0.18)':eval=frame",
-  "RGB Split": "rgbashift=rh=-7:bh=7",
-  "Glitch": "rgbashift=rh=9:bv=-9,noise=alls=22:allf=t",
-  "Zoom Blur": `scale=w='trunc(${W}*(1+0.22*max(0,1-t/0.3))/2)*2':h=-2:eval=frame,crop=${W}:${H},tmix=frames=2`,
-  "VHS": "noise=alls=14:allf=t,eq=saturation=0.8,rgbashift=rh=3:bh=-3,gblur=sigma=0.7",
-  "Vintage": "curves=vintage",
-  "Black & White": "hue=s=0,eq=contrast=1.2",
-  "Neon": "eq=saturation=2:contrast=1.2",
-  "Sharpen": "unsharp=5:5:1.3",
-  "Color Boost": "eq=saturation=1.5:contrast=1.1",
-  "Chromatic": "rgbashift=rh=4:bh=-4",
+// ---------- efeitos ----------
+// HIT: efeito curto que "bate" no começo do corte (t = segundos desde o início do corte)
+const HIT = {
+  "Flash": "eq=brightness='0.8*max(0,1-t/0.2)':eval=frame",
+  "Zoom Blur": `scale=w='trunc(${W}*(1+0.25*max(0,1-t/0.3))/2)*2':h=-2:eval=frame,crop=${W}:${H},tmix=frames=2:enable='lt(t,0.3)'`,
+  "Shake": `crop=w=iw*0.94:h=ih*0.94:x='(iw-ow)/2+sin(t*60)*(iw-ow)/2*max(0,1-t/0.3)':y='(ih-oh)/2+cos(t*70)*(ih-oh)/2*max(0,1-t/0.3)',scale=${W}:${H}`,
+  "RGB Split": "rgbashift=rh=-9:bh=9:enable='lt(t,0.3)'",
+  "Glitch": "rgbashift=rh=10:bv=-10:enable='lt(t,0.25)',noise=alls=30:allf=t:enable='lt(t,0.25)'",
+  "Motion Blur": "tmix=frames=4:enable='lt(t,0.35)'",
+  "Chromatic": "rgbashift=rh=5:bh=-5:enable='lt(t,0.3)'",
 };
-const GLOW = "Glow"; // precisa de filtro composto, tratado em seg()
+// GRADE: visual constante, igual em todos os cortes (edit consistente)
+const GRADE = {
+  "Color Boost": "eq=saturation=1.45:contrast=1.08",
+  "Vintage": "curves=vintage",
+  "VHS": "noise=alls=10:allf=t,eq=saturation=0.85,rgbashift=rh=2:bh=-2",
+  "Black & White": "hue=s=0,eq=contrast=1.2",
+  "Neon": "eq=saturation=1.9:contrast=1.15",
+  "Sharpen": "unsharp=5:5:1.0",
+  "Glow": null, // composto, tratado em seg()
+};
+const STYLES = {
+  Velocity: { cut: 2, hits: ["Zoom Blur", "Motion Blur"], grade: ["Color Boost"] },
+  Flow: { cut: 4, hits: ["Motion Blur", "Chromatic"], grade: ["Glow"] },
+  Hardstyle: { cut: 1, hits: ["Shake", "Flash", "Glitch"], grade: ["Sharpen"] },
+  Phonk: { cut: 2, hits: ["Shake", "Glitch", "RGB Split"], grade: ["VHS"] },
+  Reverse: { cut: 4, hits: ["Glitch", "RGB Split"], grade: ["Neon"] },
+  Mixtape: { cut: 4, hits: ["Flash"], grade: ["Vintage"] },
+  Manga: { cut: 2, hits: ["Flash", "Shake"], grade: ["Black & White", "Sharpen"] },
+  Hoodtrap: { cut: 2, hits: ["RGB Split", "Zoom Blur"], grade: ["Neon"] },
+};
 
-function run(cmd, args, capture) {
+// ---------- utilidades ----------
+function run(cmd, args) {
   return new Promise((res, rej) => {
     const p = spawn(cmd, args);
     let out = "", err = "";
-    p.stdout.on("data", d => { if (capture) out += d; });
-    p.stderr.on("data", d => { err = (err + d).slice(-1500); });
+    p.stdout.on("data", d => { out += d; });
+    p.stderr.on("data", d => { err = (err + d).slice(-400000); });
     p.on("error", rej);
-    p.on("close", c => c === 0 ? res(out) : rej(new Error(cmd + " falhou: " + err.slice(-300))));
+    p.on("close", c => c === 0 ? res({ out, err }) : rej(new Error(cmd + " falhou: " + err.slice(-300))));
   });
 }
 async function duration(f) {
-  try { return parseFloat(await run("ffprobe", ["-v", "error", "-show_entries", "format=duration", "-of", "csv=p=0", f], true)) || 0; }
+  try { return parseFloat((await run("ffprobe", ["-v", "error", "-show_entries", "format=duration", "-of", "csv=p=0", f])).out) || 0; }
   catch { return 0; }
 }
+const median = a => { const s = [...a].sort((x, y) => x - y); return s.length ? s[Math.floor(s.length / 2)] : 0; };
+const num = (s, re) => [...s.matchAll(re)].map(m => parseFloat(m[1]));
 
-async function seg(i, c, effs, src, out) {
-  const dur = c.b - c.a;
-  const args = ["-y"];
-  if (/^image\//.test(src.mimetype)) {
-    args.push("-loop", "1", "-t", dur.toFixed(3), "-i", src.path);
-  } else {
-    const d = await duration(src.path);
-    const start = d > dur + 0.3 ? (i * 1.37) % (d - dur - 0.1) : 0;
-    args.push("-stream_loop", "-1", "-ss", start.toFixed(2), "-t", dur.toFixed(3), "-i", src.path);
+// ---------- análise ----------
+// Curva de movimento do clip (4 amostras por segundo) e cortes de cena dentro dele
+async function analyzeClip(f) {
+  if (/^image\//.test(f.mimetype)) return { img: true, scenes: [[0, 3]], pts: [], usable: 3 };
+  const dur = await duration(f.path);
+  let pts = [];
+  try {
+    const { out } = await run("ffmpeg", ["-v", "error", "-t", "90", "-i", f.path, "-an", "-vf",
+      "fps=4,scale=96:-2,format=gray,tblend=all_mode=difference,signalstats,metadata=print:key=lavfi.signalstats.YAVG:file=-", "-f", "null", "-"]);
+    for (const m of out.matchAll(/pts_time:([\d.]+)\s+lavfi\.signalstats\.YAVG=([\d.]+)/g)) pts.push({ t: +m[1], v: +m[2] });
+  } catch (e) { /* segue sem análise */ }
+  const thr = Math.max(30, 3 * median(pts.map(p => p.v)) + 10);
+  const cuts = pts.filter(p => p.v > thr).map(p => p.t);
+  const b = [0, ...cuts, dur];
+  const scenes = [];
+  for (let i = 0; i < b.length - 1; i++) {
+    const a = b[i] + (i ? 0.05 : 0.05), z = b[i + 1] - (i < b.length - 2 ? 0.35 : 0.1);
+    if (z - a >= 0.4) scenes.push([a, z]);
   }
+  if (!scenes.length) scenes.push([0.05, Math.max(0.5, dur - 0.1)]);
+  return { img: false, dur, scenes, pts, usable: scenes.reduce((s, [a, z]) => s + (z - a), 0) };
+}
+// Edit de exemplo: ritmo (duração típica do plano) e cor
+async function analyzeRef(path) {
+  const r = { shot: 0, sat: 0 };
+  try {
+    const { err } = await run("ffmpeg", ["-i", path, "-an", "-vf", "select='gt(scene,0.3)',showinfo", "-f", "null", "-"]);
+    const t = num(err, /pts_time:([\d.]+)/g).filter((x, i, a) => i === 0 || x - a[i - 1] > 0.4);
+    const gaps = t.slice(1).map((x, i) => x - t[i]).filter(g => g < 4);
+    if (gaps.length >= 3) r.shot = median(gaps);
+  } catch (e) {}
+  try {
+    const { out } = await run("ffmpeg", ["-v", "error", "-t", "40", "-i", path, "-an", "-vf",
+      "fps=2,scale=96:-2,signalstats,metadata=print:key=lavfi.signalstats.SATAVG:file=-", "-f", "null", "-"]);
+    const v = num(out, /SATAVG=([\d.]+)/g);
+    if (v.length) r.sat = v.reduce((a, b) => a + b, 0) / v.length;
+  } catch (e) {}
+  return r;
+}
+
+// ---------- o "editor" ----------
+function winScore(c, s, d) {
+  const v = c.pts.filter(p => p.t >= s && p.t <= s + d).map(p => Math.min(p.v, 40));
+  return v.length ? v.reduce((a, b) => a + b, 0) / v.length : 1;
+}
+const overlaps = (list, s, e) => list.some(([a, b]) => s < b + 0.1 && e > a - 0.1);
+
+function bestWindow(infos, d, used, lastCi, allowOverlap) {
+  let best = null;
+  infos.forEach((c, ci) => {
+    if (c.img) { const sc = 0.5 - 0.1 * used[ci].length; if (!best || sc > best.sc) best = { ci, start: 0, sc }; return; }
+    for (const [a, z] of c.scenes) {
+      for (let s = a; s + d <= z + 1e-6; s += 0.25) {
+        if (!allowOverlap && overlaps(used[ci], s, s + d)) continue;
+        const sc = winScore(c, s, d) * (lastCi === ci ? 0.85 : 1) * (allowOverlap ? 0.5 : 1);
+        if (!best || sc > best.sc) best = { ci, start: s, sc };
+      }
+    }
+  });
+  return best;
+}
+
+function buildPlan(P, infos, hasIntro, ref) {
+  const style = STYLES[P.style] || STYLES.Velocity;
+  const bi = 60 / (P.bpm || 110);
+  let cut = P.cut || style.cut;
+  if (ref && ref.shot) cut = Math.max(1, Math.min(8, Math.round(ref.shot / bi)));
+  const musicDur = Math.min(P.dur, MAX_SECONDS);
+  // fatias de tempo, cada uma começando numa batida
+  const slots = [];
+  let t0 = 0;
+  if (hasIntro) {
+    const nb = P.beats.find(t => t >= 2);
+    const ie = nb && nb < musicDur - 1 ? nb : Math.min(2.5, musicDur / 6);
+    slots.push({ a: 0, b: ie, s: 0, intro: true });
+    t0 = ie;
+  }
+  const sel = [];
+  P.beats.forEach((t, i) => { if (t > t0 + 0.05 && t < musicDur - 0.3) sel.push(i); });
+  const pick = sel.filter((_, k) => k % cut === 0);
+  const pts = [t0, ...pick.map(i => P.beats[i]), musicDur];
+  for (let k = 0; k < pts.length - 1; k++) {
+    if (pts[k + 1] - pts[k] < 0.3 && slots.length > (hasIntro ? 1 : 0)) { slots[slots.length - 1].b = pts[k + 1]; continue; }
+    slots.push({ a: pts[k], b: pts[k + 1], s: k ? (P.str[pick[k - 1]] || 0) : 0, intro: false });
+  }
+  // regra de duração: se os clips acabam antes da música, a edit termina 2s depois do fim dos clips
+  const footage = infos.reduce((s, c) => s + c.usable, 0) * 0.92;
+  let acc = 0, keep = slots.length, truncated = false;
+  for (let i = 0; i < slots.length; i++) {
+    if (slots[i].intro) continue;
+    acc += slots[i].b - slots[i].a;
+    if (acc > footage) { keep = Math.max(i, hasIntro ? 2 : 1); truncated = true; break; }
+  }
+  slots.length = keep;
+  const vidEnd = slots[slots.length - 1].b;
+  const total = truncated ? vidEnd + 2 : vidEnd;
+  // escolher os melhores momentos: os cortes mais fortes (drops) pegam os melhores trechos
+  const body = slots.filter(s => !s.intro);
+  const strong = [...body].sort((x, y) => y.s - x.s);
+  const dropThr = (strong[Math.floor(strong.length * 0.25)] || { s: Infinity }).s;
+  const used = infos.map(() => []);
+  body.forEach(s => { s.drop = s.s >= dropThr && s.s > 0; });
+  const order = [...body].sort((x, y) => (y.drop - x.drop) || (y.s - x.s));
+  for (const s of order) {
+    const d = s.b - s.a, i = slots.indexOf(s);
+    const near = slots[i - 1] && slots[i - 1].ci !== undefined ? slots[i - 1].ci : (slots[i + 1] || {}).ci;
+    let w = bestWindow(infos, d, used, near, false) || bestWindow(infos, d, used, near, true);
+    if (!w) { const ci = infos.findIndex(c => !c.img) >= 0 ? infos.findIndex(c => !c.img) : 0; w = { ci, start: infos[ci].scenes[0][0] }; }
+    s.ci = w.ci; s.start = w.start; used[w.ci].push([w.start, w.start + d]);
+  }
+  // efeitos: cor igual na edit toda, hits só nas batidas
+  const chosen = P.fx || [];
+  const grade = [...new Set([...chosen.filter(n => n in GRADE), ...(chosen.some(n => n in GRADE) ? [] : style.grade), ...(ref && ref.sat > 14 ? ["Color Boost"] : [])])].slice(0, 2);
+  let pool = chosen.filter(n => n in HIT);
+  if (!pool.length) pool = style.hits;
+  body.forEach((s, k) => {
+    s.fx = [];
+    if (s.drop) { s.fx.push("Flash"); s.fx.push(pool.find(n => n !== "Flash") || "Zoom Blur"); }
+    else if (k % 2 === 0) s.fx.push(pool[k % pool.length]);
+    s.fx = [...new Set(s.fx)].slice(0, 2);
+  });
+  return { slots, grade, total, vidEnd, truncated, cut };
+}
+
+// ---------- render ----------
+async function seg(src, start, dur, hits, grade, out) {
+  const args = ["-y"];
+  if (/^image\//.test(src.mimetype)) args.push("-loop", "1", "-t", dur.toFixed(3), "-i", src.path);
+  else args.push("-stream_loop", "-1", "-ss", start.toFixed(2), "-t", dur.toFixed(3), "-i", src.path);
   let g = `[0:v]fps=${FPS},scale=${W}:${H}:force_original_aspect_ratio=increase:flags=fast_bilinear,crop=${W}:${H},setsar=1[v0]`;
   let k = 0;
-  for (const n of effs) {
-    if (n === GLOW) g += `;[v${k}]split[a${k}][b${k}];[b${k}]scale=iw/4:ih/4,gblur=sigma=6,scale=${W}:${H}[g${k}];[a${k}][g${k}]blend=all_mode=screen:all_opacity=0.55[v${k + 1}]`;
-    else if (FX[n]) g += `;[v${k}]${FX[n]}[v${k + 1}]`;
+  for (const n of hits) if (HIT[n]) { g += `;[v${k}]${HIT[n]}[v${k + 1}]`; k++; }
+  for (const n of grade) {
+    if (n === "Glow") g += `;[v${k}]split[a${k}][b${k}];[b${k}]scale=iw/4:ih/4,gblur=sigma=6,scale=${W}:${H}[g${k}];[a${k}][g${k}]blend=all_mode=screen:all_opacity=0.4[v${k + 1}]`;
+    else if (GRADE[n]) g += `;[v${k}]${GRADE[n]}[v${k + 1}]`;
     else continue;
     k++;
   }
   g += `;[v${k}]format=yuv420p[out]`;
-  args.push("-filter_complex", g, "-map", "[out]", "-an", "-t", dur.toFixed(3),
-    "-c:v", "libx264", "-preset", "ultrafast", "-crf", "24", "-r", String(FPS), out);
+  args.push("-filter_complex", g, "-map", "[out]", "-an", "-t", dur.toFixed(3), "-c:v", "libx264", "-preset", "ultrafast", "-crf", "24", "-r", String(FPS), out);
   await run("ffmpeg", args);
 }
 
-async function processJob(id, files, plan) {
+async function processJob(id, files, P) {
   const j = jobs[id], dir = `/tmp/job_${id}`;
   fs.mkdirSync(dir, { recursive: true });
+  j.t0 = Date.now();
   try {
-    j.status = "rendering"; j.t0 = Date.now();
-    // junta cortes muito curtos no anterior
-    const cuts = [];
-    for (const c of plan.cuts) {
-      if (cuts.length && c.b - c.a < 0.12) cuts[cuts.length - 1].b = c.b;
-      else cuts.push({ ...c });
-    }
+    j.status = "rendering"; j.stage = "Estudando os clips";
+    const ref = files.ref ? await analyzeRef(files.ref.path) : null;
+    const infos = [];
+    for (let i = 0; i < files.clips.length; i++) { infos.push(await analyzeClip(files.clips[i])); j.progress = Math.round(((i + 1) / files.clips.length) * 25); }
+    j.stage = "Montando a edit";
+    const plan = buildPlan(P, infos, !!files.intro, ref);
     const lines = [];
-    for (let i = 0; i < cuts.length; i++) {
-      const c = cuts[i];
-      const src = c.intro && files.intro ? files.intro : files.clips[c.clip % files.clips.length];
-      const names = [...new Set(plan.effs.filter(e => e.t >= c.a - 0.001 && e.t < c.b).map(e => e.n))].slice(0, 2);
+    let last = null;
+    for (let i = 0; i < plan.slots.length; i++) {
+      const s = plan.slots[i], d = s.b - s.a;
+      const src = s.intro ? files.intro : files.clips[s.ci];
       const out = `${dir}/s${i}.mp4`;
-      await seg(i, c, names, src, out);
-      lines.push(`file '${out}'`);
-      j.progress = Math.round(((i + 1) / cuts.length) * 90);
-      console.log(`job ${id.slice(0, 6)}: corte ${i + 1}/${cuts.length} (${Math.round((Date.now() - j.t0) / 1000)}s)`);
+      await seg(src, s.intro ? 0 : s.start, d, s.fx || [], plan.grade, out);
+      lines.push(`file '${out}'`); last = out;
+      j.progress = 25 + Math.round(((i + 1) / plan.slots.length) * 65);
+      console.log(`job ${id.slice(0, 6)}: corte ${i + 1}/${plan.slots.length} (${Math.round((Date.now() - j.t0) / 1000)}s)`);
+    }
+    j.stage = "Finalizando";
+    if (plan.truncated) { // 2s finais: último frame escurecendo
+      await run("ffmpeg", ["-y", "-sseof", "-0.2", "-i", last, "-frames:v", "1", `${dir}/last.png`]);
+      await run("ffmpeg", ["-y", "-loop", "1", "-framerate", String(FPS), "-i", `${dir}/last.png`, "-t", "2", "-vf", "fade=t=out:st=0.4:d=1.6,format=yuv420p",
+        "-c:v", "libx264", "-preset", "ultrafast", "-crf", "24", "-r", String(FPS), `${dir}/tail.mp4`]);
+      lines.push(`file '${dir}/tail.mp4'`);
     }
     fs.writeFileSync(`${dir}/list.txt`, lines.join("\n"));
+    const L = plan.total;
     await run("ffmpeg", ["-y", "-f", "concat", "-safe", "0", "-i", `${dir}/list.txt`, "-i", files.music.path,
-      "-map", "0:v", "-map", "1:a", "-c:v", "copy", "-c:a", "aac", "-b:a", "192k", "-shortest",
-      "-movflags", "+faststart", `${dir}/final.mp4`]);
+      "-map", "0:v", "-map", "1:a", "-c:v", "copy", "-c:a", "aac", "-b:a", "192k",
+      "-af", `afade=t=out:st=${Math.max(0, L - 1.5).toFixed(2)}:d=1.5`, "-t", L.toFixed(2), "-movflags", "+faststart", `${dir}/final.mp4`]);
     j.progress = 100; j.status = "done"; j.file = `${dir}/final.mp4`;
+    j.info = { cortes: plan.slots.length, duracao: +L.toFixed(1), cortaMusica: plan.truncated, corte: plan.cut, cor: plan.grade };
     setTimeout(() => { fs.rmSync(dir, { recursive: true, force: true }); delete jobs[id]; }, 30 * 60 * 1000);
   } catch (e) {
     j.status = "error"; j.error = String(e.message || e).slice(0, 300);
     fs.rmSync(dir, { recursive: true, force: true });
   } finally {
-    [files.music, files.intro, ...files.clips].filter(Boolean).forEach(f => fs.rm(f.path, { force: true }, () => {}));
+    [files.music, files.intro, files.ref, ...files.clips].filter(Boolean).forEach(f => fs.rm(f.path, { force: true }, () => {}));
   }
 }
 
-const uploads = {};
+// ---------- rotas ----------
 app.post("/upload", (req, res) => {
   upload.single("file")(req, res, (err) => {
     if (err) return res.status(400).json({ error: err.code === "LIMIT_FILE_SIZE" ? "Arquivo maior que 100 MB." : "Falha ao receber o arquivo." });
@@ -117,9 +261,7 @@ app.post("/upload", (req, res) => {
   });
 });
 setInterval(() => {
-  for (const [k, u] of Object.entries(uploads)) {
-    if (Date.now() - u.t > 60 * 60 * 1000) { fs.rm(u.path, { force: true }, () => {}); delete uploads[k]; }
-  }
+  for (const [k, u] of Object.entries(uploads)) if (Date.now() - u.t > 60 * 60 * 1000) { fs.rm(u.path, { force: true }, () => {}); delete uploads[k]; }
 }, 10 * 60 * 1000);
 
 app.post("/render", express.json({ limit: "2mb" }), (req, res) => {
@@ -127,35 +269,35 @@ app.post("/render", express.json({ limit: "2mb" }), (req, res) => {
   try {
     const b = req.body || {};
     const pick = (k) => (typeof k === "string" && uploads[k]) ? uploads[k] : null;
-    const music = pick(b.music);
+    const music = pick(b.music), intro = b.intro ? pick(b.intro) : null, ref = b.ref ? pick(b.ref) : null;
     const clips = (Array.isArray(b.clips) ? b.clips : []).map(pick).filter(Boolean);
-    const intro = b.intro ? pick(b.intro) : null;
     if (!music || !clips.length) return fail("Arquivos não encontrados. Envie de novo.");
-    const plan = b.plan || {};
-    if (!Array.isArray(plan.cuts) || !Array.isArray(plan.effs) || !plan.cuts.length || plan.cuts.length > 400) return fail("Plano inválido.");
-    const ok = plan.cuts.every(c => Number.isFinite(c.a) && Number.isFinite(c.b) && c.b > c.a && Number.isInteger(c.clip) && c.clip >= 0);
-    if (!ok) return fail("Plano inválido.");
-    plan.cuts = plan.cuts.filter(c => c.a < MAX_SECONDS).map(c => ({ ...c, b: Math.min(c.b, MAX_SECONDS) }));
-    if (!plan.cuts.length) return fail("Plano inválido.");
-    plan.effs = plan.effs.filter(e => e && Number.isFinite(e.t) && typeof e.n === "string");
+    const p = b.plan || {};
+    const ok = a => Array.isArray(a) && a.length <= 2000 && a.every(Number.isFinite);
+    if (!ok(p.beats) || !ok(p.str) || p.beats.length !== p.str.length || !Number.isFinite(p.dur) || p.dur < 3) return fail("Plano inválido.");
+    const P = {
+      beats: p.beats, str: p.str, dur: p.dur, bpm: Number.isFinite(p.bpm) ? p.bpm : 110,
+      style: STYLES[p.style] ? p.style : "Velocity",
+      cut: Number.isInteger(p.cut) && p.cut >= 1 && p.cut <= 8 ? p.cut : 0,
+      fx: (Array.isArray(p.fx) ? p.fx : []).filter(n => typeof n === "string" && (n in HIT || n in GRADE)),
+    };
     const id = crypto.randomUUID();
     jobs[id] = { status: "queued", progress: 0 };
-    const files = { music, intro, clips };
-    [b.music, b.intro, ...b.clips].forEach(k => { delete uploads[k]; });
-    chain = chain.then(() => processJob(id, files, plan));
+    const files = { music, intro, ref, clips };
+    [b.music, b.intro, b.ref, ...b.clips].forEach(k => { delete uploads[k]; });
+    chain = chain.then(() => processJob(id, files, P));
     res.json({ id });
   } catch (e) { fail("Não entendi o pedido."); }
 });
-
 app.get("/status/:id", (req, res) => {
   const j = jobs[req.params.id];
   if (!j) return res.status(404).json({ status: "error", error: "Edit não encontrada ou expirada." });
-  res.json({ status: j.status, progress: j.progress, error: j.error });
+  res.json({ status: j.status, progress: j.progress, stage: j.stage, info: j.info, error: j.error });
 });
 app.get("/result/:id", (req, res) => {
   const j = jobs[req.params.id];
   if (!j || j.status !== "done") return res.sendStatus(404);
   res.sendFile(j.file);
 });
-
 app.listen(process.env.PORT || 10000, "0.0.0.0", () => console.log("Life AI Server no ar"));
+module.exports = { processJob, jobs, buildPlan, analyzeClip, analyzeRef };
