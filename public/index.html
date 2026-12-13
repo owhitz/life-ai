@@ -163,7 +163,7 @@ async function analyze(file){
  const buf=await file.arrayBuffer();
  const ctx=new (window.AudioContext||window.webkitAudioContext)();
  const a=await ctx.decodeAudioData(buf);ctx.close();
- const sr=a.sampleRate,d=a.getChannelData(0),max=Math.min(d.length,sr*90);
+ const sr=a.sampleRate,d=a.getChannelData(0),max=Math.min(d.length,sr*60);
  S.dur=max/sr;
  const W=1024,H=512,en=[];
  for(let i=0;i+W<=max;i+=H){let s=0;for(let j=0;j<W;j+=4){const v=d[i+j];s+=v*v}en.push(Math.sqrt(s/(W/4)))}
@@ -248,7 +248,7 @@ const up=(f,label)=>new Promise((ok,no)=>{
  const fd=new FormData();fd.append("file",f);x.send(fd);
 });
 $("rend").onclick=async()=>{
- const b=$("rend"),msg=$("rmsg");b.disabled=true;msg.textContent="Enviando arquivos...";
+ const b=$("rend"),msg=$("rmsg");b.disabled=true;msg.textContent="Enviando arquivos...";let wl=null;
  try{
   const clips=[];
   const music=await up(S.mus,"música");
@@ -257,10 +257,15 @@ $("rend").onclick=async()=>{
   msg.textContent="Iniciando render...";
   const r=await fetch(RENDER_API,{method:"POST",headers:{"Content-Type":"application/json"},body:JSON.stringify({music,intro,clips,plan:S.plan})});
   const j=await r.json();if(!r.ok)throw new Error(j.error||"erro");
+  let fails=0;const t0=Date.now();
+  try{wl=await navigator.wakeLock.request("screen")}catch(e){}
   for(;;){
-   await wait(1500);const s=await (await fetch("/status/"+j.id)).json();
+   await wait(2000);let s;
+   try{s=await (await fetch("/status/"+j.id)).json();fails=0}
+   catch(e){if(++fails>30)throw new Error("perdi a conexão com o servidor");msg.textContent="Reconectando...";continue}
    if(s.status==="error")throw new Error(s.error);
-   msg.textContent=s.status==="queued"?"Na fila...":"Renderizando... "+s.progress+"%";
+   const el=Math.round((Date.now()-t0)/1000);
+   msg.textContent=(s.status==="queued"?"Na fila...":"Renderizando... "+s.progress+"%")+" · "+Math.floor(el/60)+":"+String(el%60).padStart(2,"0");
    if(s.status==="done"){
     msg.textContent="";const v=document.createElement("video");v.controls=true;v.playsInline=true;v.src="/result/"+j.id;
     v.style.cssText="width:100%;max-height:70vh;border-radius:12px";msg.appendChild(v);
@@ -269,9 +274,9 @@ $("rend").onclick=async()=>{
    }
   }
  }catch(e){msg.textContent="Não consegui renderizar: "+e.message}
+ try{if(wl)wl.release()}catch(e){}
  b.disabled=false;
 };
 </script>
 </body>
 </html>
- 
