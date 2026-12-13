@@ -64,6 +64,7 @@ button:focus-visible{outline:2px solid var(--ac);outline-offset:2px}
 <label class="drop" id="dMus"><input type="file" accept="audio/*,video/*" id="fMus"><strong>Música</strong><span>Toque para escolher o áudio</span></label>
 <label class="drop" id="dInt"><input type="file" accept="video/*,image/*" id="fInt"><strong>Intro (opcional)</strong><span>Vídeo ou imagem que abre a edit</span></label>
 <label class="drop" id="dClp"><input type="file" accept="video/*,image/*" id="fClp" multiple><strong>Clips</strong><span>Escolha vários vídeos de uma vez</span></label>
+<label class="drop" id="dRef"><input type="file" accept="video/*" id="fRef"><strong>Edit de exemplo (opcional)</strong><span>Uma edit sua pra IA copiar o ritmo e a cor</span></label>
 </section>
 
 <section>
@@ -144,6 +145,10 @@ $("fInt").onchange=async e=>{
  const f=e.target.files[0];if(!f)return;sp("dInt","Lendo "+f.name+"...");
  try{S.intro=await keep(f);mark("dInt",0,S.intro.name)}catch(err){S.intro=null;$("dInt").classList.remove("ok");sp("dInt",err.message)}
 };
+$("fRef").onchange=async e=>{
+ const f=e.target.files[0];if(!f)return;sp("dRef","Lendo "+f.name+"...");
+ try{S.ref=await keep(f);mark("dRef",0,S.ref.name)}catch(err){S.ref=null;$("dRef").classList.remove("ok");sp("dRef",err.message)}
+};
 $("fClp").onchange=async e=>{
  const list=[...e.target.files];if(!list.length)return;S.clips=[];sp("dClp","Lendo clips...");
  const bad=[];
@@ -188,7 +193,7 @@ function plan(){
  if(/(lent|calm|suave)/.test(txt))cut=Math.max(cut,4);
  const fx=new Set(S.fx);
  FX.forEach(n=>{if(txt.includes(n.toLowerCase()))fx.add(n)});
- if(!fx.size)st.fx.forEach(n=>fx.add(n));
+ const chosen=[...fx];if(!fx.size)st.fx.forEach(n=>fx.add(n));
  const fxl=[...fx];
  const sorted=[...S.str].sort((a,b)=>b-a),thr=sorted[Math.floor(sorted.length*0.15)]||Infinity;
  const cuts=[],effs=[];let ci=0,introLen=S.intro?Math.min(2.5,S.dur/6):0;
@@ -201,7 +206,7 @@ function plan(){
   if(S.str[i]>=thr){effs.push({t,n:fx.has("Flash")||!fxl.length?"Flash":fxl[i%fxl.length],drop:1});effs.push({t,n:fx.has("Shake")?"Shake":"Shake",drop:1})}
   else if(i%cut===0&&fxl.length)effs.push({t,n:fxl[i%fxl.length],drop:0});
  });
- return {cuts,effs,cut,fxl};
+ return {cuts,effs,cut,fxl,chosen};
 }
 
 function draw(p){
@@ -232,9 +237,9 @@ $("go").onclick=async()=>{
  }
  $("run").scrollIntoView({block:"nearest"});
  $("stat").innerHTML=`<div>${Math.round(S.bpm)}<small>BPM</small></div><div>${p.cuts.length}<small>cortes</small></div><div>${p.effs.filter(e=>e.drop).length/2|0}<small>drops</small></div><div>${S.style}<small>estilo</small></div>`;
- draw(p);S.plan=p;
+ draw(p);S.plan=p;S.req={beats:S.beats.map(x=>+x.toFixed(3)),str:S.str.map(x=>+x.toFixed(2)),dur:+S.dur.toFixed(2),bpm:Math.round(S.bpm),style:S.style,cut:p.cut,fx:p.chosen};
  let rep=0;p.cuts.forEach((c,i)=>{if(i&&c.clip===p.cuts[i-1].clip)rep++});
- $("ver").textContent=`Verificação: todos os ${p.cuts.length} cortes caem em batidas e ${rep?rep+" clip(s) repetiram em sequência (só acontece com um clip enviado).":"nenhum clip repete em sequência."} Cortes a cada ${p.cut} batida(s). Efeitos: ${p.fxl.join(", ")}.`;
+ $("ver").textContent=`Verificação: todos os ${p.cuts.length} cortes caem em batidas e ${rep?rep+" clip(s) repetiram em sequência (só acontece com um clip enviado).":"nenhum clip repete em sequência."} Cortes a cada ${p.cut} batida(s). Efeitos: ${p.fxl.join(", ")}. No render, a IA escolhe os melhores trechos dos clips.`;
  $("out").hidden=false;$("go").disabled=false;
  $("rend").disabled=!RENDER_API;
  $("out").scrollIntoView({behavior:"smooth",block:"start"});
@@ -253,9 +258,10 @@ $("rend").onclick=async()=>{
   const clips=[];
   const music=await up(S.mus,"música");
   const intro=S.intro?await up(S.intro,"intro"):null;
+  const ref=S.ref?await up(S.ref,"edit de exemplo"):null;
   for(let i=0;i<S.clips.length;i++)clips.push(await up(S.clips[i],"clip "+(i+1)+" de "+S.clips.length));
   msg.textContent="Iniciando render...";
-  const r=await fetch(RENDER_API,{method:"POST",headers:{"Content-Type":"application/json"},body:JSON.stringify({music,intro,clips,plan:S.plan})});
+  const r=await fetch(RENDER_API,{method:"POST",headers:{"Content-Type":"application/json"},body:JSON.stringify({music,intro,clips,ref,plan:S.req})});
   const j=await r.json();if(!r.ok)throw new Error(j.error||"erro");
   let fails=0;const t0=Date.now();
   try{wl=await navigator.wakeLock.request("screen")}catch(e){}
@@ -265,10 +271,11 @@ $("rend").onclick=async()=>{
    catch(e){if(++fails>30)throw new Error("perdi a conexão com o servidor");msg.textContent="Reconectando...";continue}
    if(s.status==="error")throw new Error(s.error);
    const el=Math.round((Date.now()-t0)/1000);
-   msg.textContent=(s.status==="queued"?"Na fila...":"Renderizando... "+s.progress+"%")+" · "+Math.floor(el/60)+":"+String(el%60).padStart(2,"0");
+   msg.textContent=(s.status==="queued"?"Na fila...":(s.stage||"Renderizando")+"... "+s.progress+"%")+" · "+Math.floor(el/60)+":"+String(el%60).padStart(2,"0");
    if(s.status==="done"){
     msg.textContent="";const v=document.createElement("video");v.controls=true;v.playsInline=true;v.src="/result/"+j.id;
     v.style.cssText="width:100%;max-height:70vh;border-radius:12px";msg.appendChild(v);
+    if(s.info){const q=document.createElement("p");q.textContent=s.info.cortes+" cortes · "+s.info.duracao+" s"+(s.info.cortaMusica?" · os clips acabaram, então a música foi cortada 2 s depois":"");msg.appendChild(q)}
     const a=document.createElement("a");a.href="/result/"+j.id;a.download="life-ai-edit.mp4";a.textContent="Baixar edit";a.className="go";
     a.style.cssText="display:block;text-align:center;margin-top:10px;text-decoration:none";msg.appendChild(a);setTimeout(()=>a.click(),400);break;
    }
