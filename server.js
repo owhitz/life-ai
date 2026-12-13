@@ -4,8 +4,8 @@ const { spawn } = require("child_process");
 const fs = require("fs");
 const crypto = require("crypto");
 
-const W = +process.env.W || 720, H = +process.env.H || 1280, FPS = 30;
-const MAX_SECONDS = +process.env.MAX_SECONDS || 120;
+const W = +process.env.W || 540, H = +process.env.H || 960, FPS = 30;
+const MAX_SECONDS = +process.env.MAX_SECONDS || 60;
 const app = express();
 const upload = multer({ dest: "/tmp/up", limits: { fileSize: 100 * 1024 * 1024, files: 32 } });
 const jobs = {};
@@ -56,17 +56,17 @@ async function seg(i, c, effs, src, out) {
     const start = d > dur + 0.3 ? (i * 1.37) % (d - dur - 0.1) : 0;
     args.push("-stream_loop", "-1", "-ss", start.toFixed(2), "-t", dur.toFixed(3), "-i", src.path);
   }
-  let g = `[0:v]fps=${FPS},scale=${W}:${H}:force_original_aspect_ratio=increase,crop=${W}:${H},setsar=1[v0]`;
+  let g = `[0:v]fps=${FPS},scale=${W}:${H}:force_original_aspect_ratio=increase:flags=fast_bilinear,crop=${W}:${H},setsar=1[v0]`;
   let k = 0;
   for (const n of effs) {
-    if (n === GLOW) g += `;[v${k}]split[a${k}][b${k}];[b${k}]gblur=sigma=22[g${k}];[a${k}][g${k}]blend=all_mode=screen:all_opacity=0.55[v${k + 1}]`;
+    if (n === GLOW) g += `;[v${k}]split[a${k}][b${k}];[b${k}]scale=iw/4:ih/4,gblur=sigma=6,scale=${W}:${H}[g${k}];[a${k}][g${k}]blend=all_mode=screen:all_opacity=0.55[v${k + 1}]`;
     else if (FX[n]) g += `;[v${k}]${FX[n]}[v${k + 1}]`;
     else continue;
     k++;
   }
   g += `;[v${k}]format=yuv420p[out]`;
   args.push("-filter_complex", g, "-map", "[out]", "-an", "-t", dur.toFixed(3),
-    "-c:v", "libx264", "-preset", "veryfast", "-crf", "21", "-r", String(FPS), out);
+    "-c:v", "libx264", "-preset", "ultrafast", "-crf", "24", "-r", String(FPS), out);
   await run("ffmpeg", args);
 }
 
@@ -74,7 +74,7 @@ async function processJob(id, files, plan) {
   const j = jobs[id], dir = `/tmp/job_${id}`;
   fs.mkdirSync(dir, { recursive: true });
   try {
-    j.status = "rendering";
+    j.status = "rendering"; j.t0 = Date.now();
     // junta cortes muito curtos no anterior
     const cuts = [];
     for (const c of plan.cuts) {
@@ -85,11 +85,12 @@ async function processJob(id, files, plan) {
     for (let i = 0; i < cuts.length; i++) {
       const c = cuts[i];
       const src = c.intro && files.intro ? files.intro : files.clips[c.clip % files.clips.length];
-      const names = [...new Set(plan.effs.filter(e => e.t >= c.a - 0.001 && e.t < c.b).map(e => e.n))].slice(0, 3);
+      const names = [...new Set(plan.effs.filter(e => e.t >= c.a - 0.001 && e.t < c.b).map(e => e.n))].slice(0, 2);
       const out = `${dir}/s${i}.mp4`;
       await seg(i, c, names, src, out);
       lines.push(`file '${out}'`);
       j.progress = Math.round(((i + 1) / cuts.length) * 90);
+      console.log(`job ${id.slice(0, 6)}: corte ${i + 1}/${cuts.length} (${Math.round((Date.now() - j.t0) / 1000)}s)`);
     }
     fs.writeFileSync(`${dir}/list.txt`, lines.join("\n"));
     await run("ffmpeg", ["-y", "-f", "concat", "-safe", "0", "-i", `${dir}/list.txt`, "-i", files.music.path,
@@ -133,7 +134,9 @@ app.post("/render", express.json({ limit: "2mb" }), (req, res) => {
     const plan = b.plan || {};
     if (!Array.isArray(plan.cuts) || !Array.isArray(plan.effs) || !plan.cuts.length || plan.cuts.length > 400) return fail("Plano inválido.");
     const ok = plan.cuts.every(c => Number.isFinite(c.a) && Number.isFinite(c.b) && c.b > c.a && Number.isInteger(c.clip) && c.clip >= 0);
-    if (!ok || plan.cuts[plan.cuts.length - 1].b > MAX_SECONDS) return fail("Plano inválido ou longo demais.");
+    if (!ok) return fail("Plano inválido.");
+    plan.cuts = plan.cuts.filter(c => c.a < MAX_SECONDS).map(c => ({ ...c, b: Math.min(c.b, MAX_SECONDS) }));
+    if (!plan.cuts.length) return fail("Plano inválido.");
     plan.effs = plan.effs.filter(e => e && Number.isFinite(e.t) && typeof e.n === "string");
     const id = crypto.randomUUID();
     jobs[id] = { status: "queued", progress: 0 };
