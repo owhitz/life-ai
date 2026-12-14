@@ -51,10 +51,11 @@ const STYLES = {
 };
 
 // ---------- utilidades ----------
-function run(cmd, args) {
+function run(cmd, args, timeoutMs) {
   return new Promise((res, rej) => {
     const p = spawn(cmd, args);
     let out = "", err = "";
+    if (timeoutMs) setTimeout(() => { p.kill("SIGKILL"); }, timeoutMs);
     p.stdout.on("data", d => { out += d; });
     p.stderr.on("data", d => { err = (err + d).slice(-400000); });
     p.on("error", rej);
@@ -70,15 +71,21 @@ const num = (s, re) => [...s.matchAll(re)].map(m => parseFloat(m[1]));
 
 // ---------- análise ----------
 // Curva de movimento do clip (4 amostras por segundo) e cortes de cena dentro dele
-async function analyzeClip(f) {
+async function sampleClip(path, fast, ms) {
+  const vf = "scale=96:-2,format=gray,tblend=all_mode=difference,signalstats,metadata=print:key=lavfi.signalstats.YAVG:file=-";
+  const args = fast
+    ? ["-v", "error", "-skip_frame", "nokey", "-t", "120", "-i", path, "-an", "-vf", vf, "-fps_mode", "passthrough", "-f", "null", "-"]
+    : ["-v", "error", "-t", "90", "-i", path, "-an", "-vf", "fps=4," + vf, "-f", "null", "-"];
+  const { out } = await run("ffmpeg", args, ms);
+  return [...out.matchAll(/pts_time:([\d.]+)\s+lavfi\.signalstats\.YAVG=([\d.]+)/g)].map(m => ({ t: +m[1], v: +m[2] }));
+}
+// análise completa (4 amostras/s); se demorar demais, cai pro modo rápido (só quadros-chave)
+async function analyzeClip(f, forceFast) {
   if (/^image\//.test(f.mimetype)) return { img: true, scenes: [[0, 3]], pts: [], usable: 3 };
   const dur = await duration(f.path);
   let pts = [];
-  try {
-    const { out } = await run("ffmpeg", ["-v", "error", "-t", "90", "-i", f.path, "-an", "-vf",
-      "fps=4,scale=96:-2,format=gray,tblend=all_mode=difference,signalstats,metadata=print:key=lavfi.signalstats.YAVG:file=-", "-f", "null", "-"]);
-    for (const m of out.matchAll(/pts_time:([\d.]+)\s+lavfi\.signalstats\.YAVG=([\d.]+)/g)) pts.push({ t: +m[1], v: +m[2] });
-  } catch (e) { /* segue sem análise */ }
+  if (!forceFast) { try { pts = await sampleClip(f.path, false, 20000); } catch (e) {} }
+  if (!pts.length) { try { pts = await sampleClip(f.path, true, 30000); } catch (e) {} }
   const thr = Math.max(30, 3 * median(pts.map(p => p.v)) + 10);
   const cuts = pts.filter(p => p.v > thr).map(p => p.t);
   const b = [0, ...cuts, dur];
@@ -111,7 +118,10 @@ async function analyzeRef(path) {
 // ---------- o "editor" ----------
 function winScore(c, s, d) {
   const v = c.pts.filter(p => p.t >= s && p.t <= s + d).map(p => Math.min(p.v, 40));
-  return v.length ? v.reduce((a, b) => a + b, 0) / v.length : 1;
+  if (v.length) return v.reduce((a, b) => a + b, 0) / v.length;
+  if (!c.pts.length) return 1;
+  const mid = s + d / 2, n = c.pts.reduce((b, p) => Math.abs(p.t - mid) < Math.abs(b.t - mid) ? p : b);
+  return Math.min(n.v, 40);
 }
 const overlaps = (list, s, e) => list.some(([a, b]) => s < b + 0.1 && e > a - 0.1);
 
@@ -226,7 +236,7 @@ async function processJob(id, files, P) {
     j.status = "rendering"; j.stage = "Estudando os clips";
     const ref = files.ref ? await analyzeRef(files.ref.path) : null;
     const infos = [];
-    for (let i = 0; i < files.clips.length; i++) { infos.push(await analyzeClip(files.clips[i])); j.progress = Math.round(((i + 1) / files.clips.length) * 25); }
+    for (let i = 0; i < files.clips.length; i++) { j.stage = `Estudando clip ${i + 1} de ${files.clips.length}`; infos.push(await analyzeClip(files.clips[i], Date.now() - j.t0 > 40000)); j.progress = Math.round(((i + 1) / files.clips.length) * 25); }
     j.stage = "Montando a edit";
     const plan = buildPlan(P, infos, !!files.intro, ref);
     let tf = null, tsize = 0;
@@ -320,3 +330,4 @@ app.get("/result/:id", (req, res) => {
 });
 app.listen(process.env.PORT || 10000, "0.0.0.0", () => console.log("Life AI Server no ar"));
 module.exports = { processJob, jobs, buildPlan, analyzeClip, analyzeRef };
+ 
